@@ -18,14 +18,19 @@ Usage:
 """
 
 import argparse
+import asyncio
 import os
 import re
 import sys
 import threading
+import time
 import unicodedata
 import webbrowser
+from datetime import datetime, timezone
 
 from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
+from telethon.tl.functions.account import UpdateStatusRequest
 
 import config
 from windows_toasts import Toast, WindowsToaster
@@ -42,6 +47,17 @@ OPEN_BROWSER_ON_MATCH = True
 # How many times to repeat the alert sound (extra loud/urgent on top of the
 # toast's own notification sound).
 ALERT_SOUND_REPEATS = 3
+
+# Telegram doesn't reliably push updates from large channels in real time, so
+# we also poll the channel for new messages every N seconds and alert on
+# whichever path (push or poll) sees a message first.
+POLL_INTERVAL_SECONDS = 2
+# Upper bound for the poll interval after backing off on FloodWaitError.
+POLL_INTERVAL_MAX_SECONDS = 10
+
+# How often to re-mark the account as "online"; Telegram prioritizes update
+# delivery to online sessions.
+ONLINE_PING_SECONDS = 60
 
 
 def normalize_text(text: str) -> str:
@@ -99,23 +115,38 @@ def play_alert_sound():
     threading.Thread(target=_play, daemon=True).start()
 
 
+_toaster = WindowsToaster("BDV Alert Monitor")
+
+
 def show_notification(message_text: str):
-    toaster = WindowsToaster("BDV Alert Monitor")
     toast = Toast()
     toast.text_fields = ["🚨 BDV ACTIVA — COMPRA YA", message_text]
-    toaster.show_toast(toast)
+    _toaster.show_toast(toast)
 
 
 def handle_match(message_text: str):
+    """Fire the alert. Sound goes first (most urgent), and the toast and
+    browser run in background threads so nothing here blocks the Telethon
+    event loop."""
+    t0 = time.perf_counter()
+    play_alert_sound()
+    threading.Thread(target=show_notification, args=(message_text,), daemon=True).start()
+    if OPEN_BROWSER_ON_MATCH:
+        threading.Thread(target=webbrowser.open, args=(config.BDV_URL,), daemon=True).start()
+
     print("\n=== MATCH ===")
     print(message_text)
+    print(f"(alert dispatched in {(time.perf_counter() - t0) * 1000:.0f} ms)")
     print("=============\n")
 
-    show_notification(message_text)
-    play_alert_sound()
 
-    if OPEN_BROWSER_ON_MATCH:
-        webbrowser.open(config.BDV_URL)
+def _log_lag(message, path: str):
+    """Log how long after Telegram's server timestamp we saw this message,
+    to tell Telegram delivery delay apart from local delay."""
+    sent = message.edit_date if path == "edit" and message.edit_date else message.date
+    now = datetime.now(timezone.utc)
+    lag = (now - sent).total_seconds() if sent else float("nan")
+    print(f"[{now:%H:%M:%S}] msg={message.id} path={path} lag={lag:.1f}s")
 
 
 async def list_chats(client: TelegramClient):
@@ -133,15 +164,67 @@ async def run_monitor(client: TelegramClient, chat_id):
     print(f"Monitoring chat: {chat_name} ({chat_id})")
     print(f"Watching banks: {', '.join(config.TARGET_BANK_CODES)}")
     print("Rule: (ACTIVO|ACTIVA) + INTERVENCION + <bank>, excluding CERRADO/CERRADA")
+    print(f"Delivery: push + edits + polling every {POLL_INTERVAL_SECONDS}s")
     print("Waiting for messages... (Ctrl+C to stop)\n")
 
-    @client.on(events.NewMessage(chats=chat_id))
-    async def _handler(event):
-        text = event.raw_text or ""
+    # A message can reach us by push, by poll and again as an edit; alert once.
+    alerted_ids = set()
+    # Newest message id seen by any path, so the poller only fetches newer ones.
+    latest = await client.get_messages(entity, limit=1)
+    state = {"last_seen_id": latest[0].id if latest else 0}
+
+    def process(message, path: str):
+        _log_lag(message, path)
+        if path != "edit":
+            state["last_seen_id"] = max(state["last_seen_id"], message.id)
+        if message.id in alerted_ids:
+            return
+        text = message.raw_text or ""
         if message_matches(text):
+            alerted_ids.add(message.id)
             handle_match(text)
 
-    await client.run_until_disconnected()
+    @client.on(events.NewMessage(chats=chat_id))
+    async def _on_new(event):
+        process(event.message, "push")
+
+    # Channels often post a message and then edit it into "ACTIVA".
+    @client.on(events.MessageEdited(chats=chat_id))
+    async def _on_edit(event):
+        process(event.message, "edit")
+
+    async def poll_loop():
+        interval = POLL_INTERVAL_SECONDS
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                messages = await client.get_messages(entity, limit=5, min_id=state["last_seen_id"])
+            except FloodWaitError as e:
+                interval = min(interval * 2, POLL_INTERVAL_MAX_SECONDS)
+                print(f"[poll] FloodWait {e.seconds}s; poll interval now {interval}s")
+                await asyncio.sleep(e.seconds)
+                continue
+            except Exception as e:  # keep polling through transient errors
+                print(f"[poll] error: {e!r}")
+                continue
+            for message in reversed(messages):  # oldest first
+                if message.id > state["last_seen_id"]:
+                    process(message, "poll")
+
+    async def online_loop():
+        while True:
+            try:
+                await client(UpdateStatusRequest(offline=False))
+            except Exception as e:
+                print(f"[online] error: {e!r}")
+            await asyncio.sleep(ONLINE_PING_SECONDS)
+
+    tasks = [asyncio.ensure_future(poll_loop()), asyncio.ensure_future(online_loop())]
+    try:
+        await client.run_until_disconnected()
+    finally:
+        for task in tasks:
+            task.cancel()
 
 
 def main():

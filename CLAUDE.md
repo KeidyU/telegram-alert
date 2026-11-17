@@ -71,14 +71,18 @@ Three files carry all the logic:
     of what else it contains. The bank regex (`_BANK_RE`) is built once at import time from
     `config.get_target_bank_terms()`, so changing `TARGET_BANK_CODES` in `.env` requires a
     restart, not a code change.
-  - `run_monitor()` registers a single `events.NewMessage(chats=chat_id)` handler scoped to
-    one chat ID from config; `list_chats()` (the `--list-chats` flag) iterates all dialogs
-    to help find that ID.
-  - On a match: `show_notification()` (via `windows_toasts`) shows a toast titled
-    `"🚨 BDV ACTIVA — COMPRA YA"` with the message body; `play_alert_sound()` loops
-    `winsound.PlaySound("SystemExclamation", ...)` in a background thread (kept off the
-    asyncio loop so it doesn't block Telethon); `OPEN_BROWSER_ON_MATCH` (top-of-file toggle
-    in `main.py`) optionally opens `config.BDV_URL`.
+  - `run_monitor()` watches one chat ID from config through three paths that race each
+    other: `events.NewMessage` (push), `events.MessageEdited` (channels often edit a post
+    into "ACTIVA"), and a poller fetching new messages every `POLL_INTERVAL_SECONDS`
+    (Telegram doesn't reliably push large-channel updates in real time). A background task
+    also keeps the account "online". All paths go through one `process()` that logs a
+    `lag=` line per message and dedupes by message id, so each message alerts once.
+    `list_chats()` (the `--list-chats` flag) iterates all dialogs to help find that ID.
+  - On a match, `handle_match()` starts `play_alert_sound()` first (loops
+    `winsound.PlaySound("SystemExclamation", ...)` in a background thread), then the toast
+    (`"🚨 BDV ACTIVA — COMPRA YA"`, via a module-level `windows_toasts` toaster) and the
+    optional browser open (`OPEN_BROWSER_ON_MATCH` -> `config.BDV_URL`), each in its own
+    thread — nothing on the match path may block the asyncio loop.
 
 ## Roadmap
 
@@ -98,8 +102,9 @@ subscriber, one bank (BDV).
 
 - The Phase 0 Telethon listener keeps running (unchanged matching logic), but moves to a
   systemd service on the KVM4 VPS instead of a Windows desktop.
-- A new `ALERT_MODE` setting in `.env` (`windows` | `mobile`) selects the reaction path in
-  `main.py`, so Phase 0's behavior is preserved and selectable, not removed:
+- A new `ALERT_MODE` setting in `.env` (comma list of `windows`, `mobile`) selects the
+  reaction path(s) in `main.py`, so Phase 0's behavior is preserved and can run alongside
+  the phone path:
   - `ALERT_MODE=windows` (default): today's Windows toast + sound + browser open.
   - `ALERT_MODE=mobile`: POST the match (bank + message) to an n8n webhook instead, with a
     shared-secret header.

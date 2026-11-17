@@ -35,20 +35,45 @@ only render for bot-sent messages — sending from the user account instead woul
 dropping the tappable button in favor of a plain text link. Flagging this here in case
 that trade-off isn't acceptable and the plain-link route is preferred later.
 
+## Latency budget (the requirement that drives every choice below)
+
+An intervention stays active for only 1–2 minutes, so the alert must land within seconds.
+Target: **< 3 s from channel post to the PC alarm; < 5 s to the phone push.**
+
+| Hop | Expected | How it's kept low |
+|---|---|---|
+| Channel post → listener sees it | 0–2 s | push + edits + poll every 2 s + "online" ping (already in `main.py`) |
+| Listener → n8n webhook | < 0.3 s | async HTTP, localhost if n8n is on the same VPS |
+| n8n → Telegram Bot API | < 0.5 s | minimal workflow, respond immediately |
+| Bot API → phone notification | ~1 s | normal (not silent) message, loud custom sound on the bot chat |
+
+`main.py` already logs a `lag=` line for every message (receive time minus Telegram's
+server timestamp, and which path — `push`/`poll`/`edit` — delivered it). Use it to check
+the budget on the PC today and on the VPS after migration.
+
+Why polling: the monitored chat is a large broadcast channel, and Telegram does not
+reliably push updates from large channels to user clients in real time (the official apps
+poll while the channel is open). Push alone can arrive seconds late or in bursts.
+
 ## Changes to this repo (when Phase 1 is implemented)
 
-- `main.py`: branch `handle_match()` on `config.get_alert_mode()` —
-  `"windows"` keeps the existing `show_notification()`/`play_alert_sound()`/
-  `webbrowser.open()` path untouched; `"mobile"` POSTs `{bank, message}` plus a
-  shared-secret header to the n8n webhook (new `requests` dependency). Windows-only
-  imports (`windows_toasts`, `winsound`) stay guarded so the script still runs on Linux
-  when `ALERT_MODE=mobile`.
-- `config.py`: add `get_alert_mode()` (default `"windows"`), `get_alert_webhook_url()`,
+- `main.py`: branch `handle_match()` on `config.get_alert_modes()` —
+  `"windows"` keeps the existing sound/toast/browser path untouched; `"mobile"` POSTs
+  `{bank, message, message_id, posted_at}` plus a shared-secret header to the n8n webhook.
+  Use an **async** client (`httpx.AsyncClient`, ~3 s timeout, one retry) scheduled as a
+  task, so the POST never blocks the Telethon loop or the poller. Windows-only imports
+  (`windows_toasts`, `winsound`) stay guarded so the script still runs on Linux.
+- `ALERT_MODE` is a **comma list** (`windows`, `mobile`, or `windows,mobile`), so the PC
+  alarm can stay on in parallel while the phone path is proven — not either/or.
+- `config.py`: add `get_alert_modes()` (default `["windows"]`), `get_alert_webhook_url()`,
   `get_webhook_secret()` — same `_require`-backed pattern as the existing getters, only
-  required when `ALERT_MODE=mobile`.
+  required when `mobile` is in the list.
 - `.env.example`: document `ALERT_MODE`, `N8N_ALERT_WEBHOOK_URL`, `N8N_WEBHOOK_SECRET`.
-- `requirements.txt`: add `requests`; `windows-toasts`/Windows-only pieces stay since
+- `requirements.txt`: add `httpx`; `windows-toasts`/Windows-only pieces stay since
   `ALERT_MODE=windows` must keep working.
+- **Health alerts** (a silent failure is as bad as a late alert): the listener sends the
+  operator a daily heartbeat and a message on (re)connect through the notify bot; the
+  systemd unit gets `OnFailure=` pointing at a one-shot unit that does the same.
 - `README.md`: document both `ALERT_MODE` values and add a "Deploying on the VPS" section
   (systemd unit, first interactive login over SSH to produce `.session` on the VPS itself,
   log location).
@@ -60,19 +85,27 @@ that trade-off isn't acceptable and the plain-link route is preferred later.
 3. **Workflow "Subscribe"**: Telegram Trigger (notify bot) -> branch on whether a
    `subscribers` row exists for the incoming `chat_id` and whether `email` is set ->
    create row / store email / reply accordingly, per the flow in the diagram above.
-4. **Workflow "Alert"**: Webhook (POST, header-auth secret matching `N8N_WEBHOOK_SECRET`)
-   -> query `subscribers` where `email` is set -> Telegram `sendMessage` per row with the
-   bank + message text and an inline URL button "Abrir Banco de Venezuela 🏦" -> `BDV_URL`.
+4. **Workflow "Alert"**: Webhook (POST, header-auth secret matching `N8N_WEBHOOK_SECRET`,
+   response mode "Immediately") -> query `subscribers` where `email` is set -> Telegram
+   `sendMessage` per row with the bank + message text and an inline URL button
+   "Abrir Banco de Venezuela 🏦" -> `BDV_URL`. Keep it to these nodes only — no extra
+   formatting/lookup steps on the hot path. Never set `disable_notification`.
+5. **Subscribe confirmation text** tells the subscriber to give the bot chat a loud custom
+   notification sound and to exempt Telegram from battery optimization (Android), since
+   the phone's notification settings are the last hop of the latency budget.
 
 ## Deployment on the KVM4
 
+- **Pick the VPS location by the account's Telegram DC**: print `client.session.dc_id`
+  (DC1/DC3 = Miami, DC2/DC4 = Amsterdam, DC5 = Singapore) and choose the closest Hostinger
+  KVM4 region. Enable `chrony` so the `lag=` measurements are trustworthy.
 - Copy the repo to the VPS; create a venv; `pip install -r requirements.txt`.
 - Run `python main.py --list-chats` **interactively over SSH once** to complete the
   phone/code/2FA login and produce `.session` directly on the VPS; `chmod 600` it.
 - Create a systemd unit (`telegram-alert.service`) running `main.py` under the venv,
   `Restart=on-failure`.
-- Confirm the Telethon process can reach the n8n webhook URL (verify whether the reverse
-  proxy routes localhost or only the public domain).
+- Confirm the Telethon process can reach the n8n webhook URL; if n8n runs on the same VPS,
+  point `N8N_ALERT_WEBHOOK_URL` at localhost to skip the public reverse-proxy hop.
 
 ## Verification
 
@@ -90,3 +123,7 @@ that trade-off isn't acceptable and the plain-link route is preferred later.
 6. End-to-end with `ALERT_MODE=mobile`: start the systemd service against the real
    monitored chat, trigger a matching message, confirm the push notification arrives and
    the button opens `BDV_URL`.
+7. **Latency check**: over a day of real traffic, compare the `lag=` lines on the VPS
+   (`journalctl -u telegram-alert`) against the PC's, and the phone's arrival time against
+   the channel's post time. Must stay within the budget above; confirm no repeated
+   `[poll] FloodWait` lines.
