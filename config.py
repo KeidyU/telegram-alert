@@ -93,6 +93,18 @@ SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME", "bdv_monitor")
 # --- Optional: link to open on a match ------------------------------------
 BDV_URL = os.getenv("BDV_URL", "https://www.bancodevenezuela.com/")
 
+# --- Alert mode ------------------------------------------------------------
+# Comma-separated reaction paths on a match:
+#   windows -> toast + sound + browser on this PC (default)
+#   mobile  -> POST the match to the n8n webhook, which notifies subscribers
+# Both can run together: ALERT_MODE=windows,mobile
+VALID_ALERT_MODES = {"windows", "mobile"}
+ALERT_MODE_RAW = os.getenv("ALERT_MODE", "windows")
+
+# --- n8n webhook (only required when ALERT_MODE includes "mobile") --------
+N8N_ALERT_WEBHOOK_URL = os.getenv("N8N_ALERT_WEBHOOK_URL")
+N8N_WEBHOOK_SECRET = os.getenv("N8N_WEBHOOK_SECRET")
+
 
 def _require(value, name):
     if not value:
@@ -133,3 +145,24 @@ def get_chat_id():
         return int(raw)
     except ValueError:
         return raw
+
+
+def get_alert_modes() -> set:
+    modes = {m.strip().lower() for m in ALERT_MODE_RAW.split(",") if m.strip()}
+    unknown = modes - VALID_ALERT_MODES
+    if unknown or not modes:
+        print(
+            f"ERROR: ALERT_MODE must be a comma list of {sorted(VALID_ALERT_MODES)}, "
+            f"got {ALERT_MODE_RAW!r}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return modes
+
+
+def get_alert_webhook_url() -> str:
+    return _require(N8N_ALERT_WEBHOOK_URL, "N8N_ALERT_WEBHOOK_URL")
+
+
+def get_webhook_secret() -> str:
+    return _require(N8N_WEBHOOK_SECRET, "N8N_WEBHOOK_SECRET")

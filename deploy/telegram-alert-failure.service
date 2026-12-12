@@ -1,0 +1,14 @@
+# Tells the operator (via the n8n webhook) that the listener stopped for good.
+# Triggered by OnFailure= in telegram-alert.service.
+[Unit]
+Description=Report telegram-alert failure to n8n
+
+[Service]
+Type=oneshot
+# Reads N8N_ALERT_WEBHOOK_URL and N8N_WEBHOOK_SECRET from the app's .env.
+EnvironmentFile=/opt/telegram-alert/.env
+ExecStart=/usr/bin/curl -fsS -m 10 -X POST \
+    -H "Content-Type: application/json" \
+    -H "X-Alert-Secret: ${N8N_WEBHOOK_SECRET}" \
+    -d '{"type":"health","event":"failed"}' \
+    ${N8N_ALERT_WEBHOOK_URL}

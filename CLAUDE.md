@@ -78,11 +78,19 @@ Three files carry all the logic:
     also keeps the account "online". All paths go through one `process()` that logs a
     `lag=` line per message and dedupes by message id, so each message alerts once.
     `list_chats()` (the `--list-chats` flag) iterates all dialogs to help find that ID.
-  - On a match, `handle_match()` starts `play_alert_sound()` first (loops
+  - On a match, `handle_match()` runs every path in `config.get_alert_modes()`
+    (`ALERT_MODE`, comma list). `windows`: starts `play_alert_sound()` first (loops
     `winsound.PlaySound("SystemExclamation", ...)` in a background thread), then the toast
     (`"🚨 BDV ACTIVA — COMPRA YA"`, via a module-level `windows_toasts` toaster) and the
     optional browser open (`OPEN_BROWSER_ON_MATCH` -> `config.BDV_URL`), each in its own
-    thread — nothing on the match path may block the asyncio loop.
+    thread. `mobile`: schedules `Webhook.post()` (async `httpx`, `X-Alert-Secret` header,
+    one retry) with `{type: "alert", bank, message, message_id, posted_at}`. Nothing on the
+    match path may block the asyncio loop.
+  - With `mobile` on, the same webhook also gets `{type: "health"}` events: `started` at
+    launch and a `heartbeat` every `HEARTBEAT_HOURS`; `deploy/telegram-alert-failure.service`
+    sends `failed` via curl when systemd gives up. The listener never holds the bot token.
+  - `windows_toasts` and `winsound` imports are guarded so the script runs on Linux;
+    `requirements.txt` installs `windows-toasts` only on win32.
 
 ## Roadmap
 
@@ -95,7 +103,10 @@ monitor one chat, and on a match shows a Windows toast, plays a repeating system
 and optionally opens `BDV_URL` in the default browser. Single operator, runs on their own
 Windows PC, no server, no other subscribers.
 
-### Phase 1 — Telegram bot alert via self-hosted n8n (next)
+### Phase 1 — Telegram bot alert via self-hosted n8n (in progress)
+Repo side done (`ALERT_MODE`, webhook POST, health events, `deploy/` systemd units, README
+VPS section). Remaining: n8n workflows + notify bot, then the VPS deploy.
+
 Goal: let other people subscribe (by email) and get a push notification on their phone
 that they can tap to open the bank, without building a mobile app. Scope for the MVP: one
 subscriber, one bank (BDV).
@@ -156,5 +167,6 @@ subscriber). Known limits, in order of what bites first:
 All secrets and per-deployment settings live in `.env` (see `.env.example` for the
 template), never hardcoded: `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` (from
 https://my.telegram.org), `TELEGRAM_CHAT_ID` (numeric ID or `@username`, found via
-`--list-chats`), `TELEGRAM_SESSION_NAME`, `TARGET_BANK_CODES`, and `BDV_URL`. `.env` is
+`--list-chats`), `TELEGRAM_SESSION_NAME`, `TARGET_BANK_CODES`, `BDV_URL`, `ALERT_MODE`,
+and (for `mobile`) `N8N_ALERT_WEBHOOK_URL` / `N8N_WEBHOOK_SECRET`. `.env` is
 gitignored; only `.env.example` should ever be committed.

@@ -102,11 +102,15 @@ You should see:
 
 ```
 Monitoring chat: BDV Señales Oficiales (-1001234567890)
-Trigger phrase: 'INTERVENCION DIGITAL' (case/accent-insensitive)
+Watching banks: BDV
+Rule: (ACTIVO|ACTIVA) + INTERVENCION + <bank>, excluding CERRADO/CERRADA
+Delivery: push + edits + polling every 2s
+Alert mode: windows
 Waiting for messages... (Ctrl+C to stop)
 ```
 
-Leave this running. When a matching message arrives you'll get:
+Leave this running. With `ALERT_MODE=windows` (the default), when a matching
+message arrives you'll get:
 - A Windows toast titled **"🚨 BDV ACTIVA — COMPRA YA"** showing the message
   text.
 - A repeated system alert sound.
@@ -114,6 +118,26 @@ Leave this running. When a matching message arrives you'll get:
   `OPEN_BROWSER_ON_MATCH = False` at the top of `main.py` to disable this).
 
 Stop it any time with `Ctrl+C`.
+
+### Alert modes
+
+`ALERT_MODE` in `.env` is a comma list of reactions to a match:
+
+| Value            | What happens on a match                                       |
+|------------------|---------------------------------------------------------------|
+| `windows`        | Toast + sound + browser on this PC (default).                 |
+| `mobile`         | POST to the n8n webhook, which messages every subscriber through the notify bot with an "Open bank" button. |
+| `windows,mobile` | Both at once.                                                 |
+
+`mobile` needs `N8N_ALERT_WEBHOOK_URL` and `N8N_WEBHOOK_SECRET`. Each POST is
+JSON with the secret in the `X-Alert-Secret` header:
+
+- `{"type": "alert", "bank", "message", "message_id", "posted_at"}`: a match.
+- `{"type": "health", "event": "started" | "heartbeat" | "failed"}`: listener
+  status for the operator. `started` fires on every (re)start, `heartbeat` daily,
+  and `failed` comes from systemd when the service gives up.
+
+The n8n workflows themselves are described in `plan-migration-to-hosting.md`.
 
 ## 7. Running on another PC (standalone .exe)
 
@@ -136,6 +160,44 @@ On the other PC:
 3. Put that ID in `TELEGRAM_CHAT_ID` in `.env`.
 4. Run `BDVAlert.exe` (from a terminal or by double-click).
 
+## 8. Deploying on the VPS (Linux, `ALERT_MODE=mobile`)
+
+1. **Pick the region.** On the PC, check which Telegram data center the account
+   lives in:
+   ```powershell
+   venv\Scripts\python -c "from telethon.sync import TelegramClient; import config, os; c = TelegramClient(os.path.join(config.BASE_DIR, config.SESSION_NAME), config.get_api_id(), config.get_api_hash()); c.connect(); print(c.session.dc_id)"
+   ```
+   DC1/DC3 = Miami, DC2/DC4 = Amsterdam, DC5 = Singapore. Choose the closest VPS region.
+2. **Prepare the server** (as root):
+   ```bash
+   apt install -y python3-venv git curl chrony     # chrony keeps lag= numbers honest
+   useradd --system --no-create-home --home-dir /opt/telegram-alert tgalert
+   git clone https://github.com/KeidyU/telegram-alert.git /opt/telegram-alert
+   chown -R tgalert: /opt/telegram-alert
+   ```
+3. **Install and configure** (as `tgalert`, in `/opt/telegram-alert`):
+   ```bash
+   python3 -m venv venv && venv/bin/pip install -r requirements.txt
+   cp .env.example .env && chmod 600 .env    # fill in; ALERT_MODE=mobile
+   ```
+4. **Log in once, interactively, over SSH**, so the `.session` file is created on
+   the server itself (never copy it from the PC):
+   ```bash
+   venv/bin/python main.py --list-chats
+   chmod 600 bdv_monitor.session
+   ```
+5. **Install the service** (as root):
+   ```bash
+   cp deploy/telegram-alert.service deploy/telegram-alert-failure.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now telegram-alert
+   ```
+6. **Watch it:** `journalctl -u telegram-alert -f`. You should see the startup
+   banner and `[webhook] health -> HTTP 200`.
+
+If n8n runs on the same VPS, set `N8N_ALERT_WEBHOOK_URL` to its localhost address
+to skip the public reverse-proxy hop.
+
 ## Security notes
 
 - **Never share or commit `bdv_monitor.session` (or `.env`).** The session
@@ -154,4 +216,5 @@ On the other PC:
 | `.env.example`    | Template for your local `.env` (secrets).           |
 | `.env`            | Your real secrets — created by you, never committed.|
 | `requirements.txt`| Python dependencies.                                |
+| `deploy/`         | systemd units for running on the VPS.               |
 | `venv/`           | Local virtual environment.                          |

@@ -1,0 +1,23 @@
+# Telethon listener for the BDV alert (ALERT_MODE=mobile on the VPS).
+# Install: see README.md -> "Deploying on the VPS".
+[Unit]
+Description=Telegram BDV alert listener
+Wants=network-online.target
+After=network-online.target
+# Runs only once Restart= gives up (StartLimitBurst restarts in
+# StartLimitIntervalSec); single restarts show up as "started" health events.
+OnFailure=telegram-alert-failure.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tgalert
+WorkingDirectory=/opt/telegram-alert
+# -u: unbuffered, so print() lines reach journalctl immediately.
+ExecStart=/opt/telegram-alert/venv/bin/python -u main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
